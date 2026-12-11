@@ -19,7 +19,7 @@ import (
 )
 
 // Version indicates the version of the application
-var Version = "4.1.0"
+var Version = "4.2.0 (beta)"
 
 // Flags set via the CLI which control how the output is displayed
 
@@ -28,6 +28,12 @@ var Files = false
 
 // Languages indicates if the command line should print out the supported languages
 var Languages = false
+
+// ListCounters indicates if the command line should print out the languages that
+// have a scanner written for them rather than being counted by the generic loop.
+// Sixteen names is unreadable in a flag help string, so the flag names the count
+// and this prints the list.
+var ListCounters = false
 
 // Verbose enables verbose logging output
 var Verbose = false
@@ -350,6 +356,9 @@ var GcFileCount = 10000
 var gcPercent = -1
 var isLazy = false
 
+// IgnoreHeaderComments omits comment-only lines before the first code line from line and comment totals.
+var IgnoreHeaderComments bool
+
 // NoLarge if set true will ignore files over a certain number of lines or bytes
 var NoLarge = false
 
@@ -395,6 +404,9 @@ var HistoryBuckets = 60
 // FoldAuthors enables the name+domain identity folding fallback applied
 // after the mailmap. Toggled off via --no-fold-authors.
 var FoldAuthors = true
+
+// ExpandGlobs enables glob expansion on the values of [DirFilePaths].
+var ExpandGlobs = false
 
 // DirFilePaths is not set via flags but by arguments following the flags for file or directory to process
 var DirFilePaths = []string{}
@@ -806,7 +818,7 @@ func processLanguageFeature(name string, value Language) {
 	stringMask := byte(0)
 	processMask := byte(0)
 
-	for _, v := range value.ComplexityChecks {
+	for _, v := range caseSpellings(value.ComplexityChecks, value.CaseInsensitive) {
 		complexityMask |= v[0]
 		complexityTrie.Insert(TComplexity, []byte(v))
 		if !Complexity {
@@ -848,6 +860,16 @@ func processLanguageFeature(name string, value Language) {
 		tokenTrie.InsertClose(TString, []byte(v.Start), []byte(v.End))
 	}
 	processMask |= stringMask
+
+	for _, v := range value.CodeTokens {
+		tokenTrie.Insert(TCode, []byte(v))
+		processMask |= v[0]
+	}
+
+	if value.Heredoc {
+		tokenTrie.Insert(THeredoc, []byte(heredocOpener))
+		processMask |= heredocOpener[0]
+	}
 
 	for _, v := range value.Keywords {
 		keywordBytes = append(keywordBytes, []byte(v))
@@ -914,6 +936,8 @@ func processLanguageFeature(name string, value Language) {
 		WordComments:          wordComments,
 		CommentIsWord:         value.CommentIsWord,
 		Escape:                escape,
+		DoubledQuote:          value.DoubledQuote,
+		CloserEscapes:         []byte(value.CloserEscapes),
 		PostfixExcludes:       postfixExcludes,
 		ComplexityCheckMask:   complexityMask,
 		MultiLineCommentMask:  multiLineCommentMask,
@@ -958,6 +982,13 @@ func processFlags() {
 
 	if Dryness {
 		UlocMode = true
+	}
+
+	// The counters answer for their language by default. --no-per-language-counters
+	// puts every file back through the generic loop, which is the oracle they are
+	// written against and tested against.
+	if GenericCounterOnly {
+		SpecialisedCounters = false
 	}
 
 	printDebugF("Path Deny List: %v", PathDenyList)
@@ -1032,6 +1063,11 @@ func Process() {
 		return
 	}
 
+	if ListCounters {
+		PrintCounters(os.Stdout)
+		return
+	}
+
 	ProcessConstants()
 	processFlags()
 	cleanVisitedPaths()
@@ -1050,6 +1086,9 @@ func Process() {
 			fmt.Fprintf(os.Stderr, "warning: --report overrides --format=%s\n", Format)
 		}
 		parseReportSkip(ReportSkip)
+		if ExpandGlobs {
+			fmt.Fprintf(os.Stderr, "--report takes one positional argument; globs are not expanded")
+		}
 		if len(DirFilePaths) > 1 {
 			fmt.Fprintf(os.Stderr, "warning: --report only analyses the first positional path (%s); other paths ignored\n", DirFilePaths[0])
 		}
@@ -1127,8 +1166,22 @@ func Process() {
 	filePaths := []string{}
 	dirPaths := []string{}
 
+	allPaths := []string{}
+	if ExpandGlobs {
+		for _, pattern := range DirFilePaths {
+			matches, err := filepath.Glob(pattern)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "`%s` is an invalid pattern; skipping\n", pattern)
+			} else {
+				allPaths = append(allPaths, matches...)
+			}
+		}
+	} else {
+		allPaths = DirFilePaths
+	}
+
 	// Check if the paths or files added exist and exit if not
-	for _, f := range DirFilePaths {
+	for _, f := range allPaths {
 		fpath := filepath.Clean(f)
 
 		s, err := os.Stat(fpath)

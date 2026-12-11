@@ -4,7 +4,6 @@ package processor
 
 import (
 	"bytes"
-	"hash"
 	"regexp"
 	"slices"
 	"sync"
@@ -24,6 +23,13 @@ const (
 	TMlcomment
 	TComplexity
 	TComplexityPostfix
+	// TCode is a run of bytes the language reads as one token of code, so
+	// nothing inside it opens a comment or a string. C3 reads [< as one token,
+	// and the <* inside int[<*>] would otherwise open a comment.
+	TCode
+	// THeredoc is the << of a shell heredoc, whose closer is a word read out
+	// of the file. See heredocCloser.
+	THeredoc
 )
 
 // ByteType constants for per-byte content classification.
@@ -92,6 +98,16 @@ type Language struct {
 	// being the one that escapes with a backtick and reads a backslash as an
 	// ordinary character of a Windows path.
 	Escape string `json:"escape"`
+	// DoubledQuote marks a language whose strings with no backslash escape hold
+	// their own quote by writing it twice, which is the C# verbatim string
+	// @"say ""hi""". Only a closer of one byte is read this way; a raw """
+	// closes on a run of quotes instead, see closerRunsOn.
+	DoubledQuote bool `json:"doubledquote"`
+	// CloserEscapes lists the bytes that make the closer of a string with no
+	// backslash escape into an escape when one of them follows it straight
+	// away. Nix ends its indented string with '' and writes ''$, ''' and ''\
+	// inside one for a literal $, '' and backslash escape, none of which end it.
+	CloserEscapes string `json:"closerescapes"`
 	// CaseInsensitive marks a language that reads its own keywords in any case,
 	// so REM, rem and rEm all open a comment. The tokens are expanded into
 	// every spelling when the language is compiled rather than the match being
@@ -103,6 +119,15 @@ type Language struct {
 	// comment and "\x" is not. Distinct from the boundary that a token ending
 	// in a letter gets for free, which is worked out from the token itself.
 	CommentIsWord bool `json:"commentisword"`
+	// CodeTokens are runs of bytes the language reads as one token of code,
+	// so a comment or string opener inside one opens nothing. C3 writes a
+	// vector of unknown length as int[<*>] and its lexer reads [< as one
+	// token, so the <* there is not the <* that opens a doc comment.
+	CodeTokens []string `json:"codetokens"`
+	// Heredoc marks a shell that reads << as the start of a heredoc. The
+	// body runs to a line holding nothing but the word named after the <<,
+	// which no fixed closer could hold, so it is read out of the file.
+	Heredoc bool `json:"heredoc"`
 }
 
 // LanguageFeature is a struct which represents the conversion from Language into what is used for matching
@@ -122,6 +147,8 @@ type LanguageFeature struct {
 	// letter and so gets no boundary from WordComments. See Language.
 	CommentIsWord         bool
 	Escape                byte
+	DoubledQuote          bool
+	CloserEscapes         []byte
 	PostfixExcludes       [][]byte
 	ComplexityCheckMask   byte
 	SingleLineCommentMask byte
@@ -175,7 +202,7 @@ type FileJob struct {
 	ComplexityLine       []int64 `json:"-"`
 	CognitiveLine        []int64 `json:"-"` // per-line cognitive weight; populated only when TrackComplexityLines and Cognitive are both enabled
 	WeightedComplexity   float64
-	Hash                 hash.Hash
+	headerComments       *headerComments
 	Callback             FileJobCallback `json:"-"`
 	Binary               bool
 	Minified             bool
@@ -359,6 +386,7 @@ func (root *Trie) Match(token []byte) (int, int, []byte) {
 	node = root
 	var prevClosedNode *Trie
 	var prevClosedDepth int
+	var prevType, prevEnd int
 	for depth, c = range token {
 		if node.Table[c] == nil {
 			break
@@ -367,10 +395,40 @@ func (root *Trie) Match(token []byte) (int, int, []byte) {
 		if len(node.Close) > 0 {
 			prevClosedNode = node
 			prevClosedDepth = depth
+		} else if node.Type != 0 {
+			prevType = node.Type
+			prevEnd = depth + 1
 		}
 	}
-	if len(node.Close) == 0 && prevClosedNode != nil {
+	// A string or comment opener that begins a longer token, such as the " in
+	// front of a """, still opens when the rest of that token does not follow.
+	// When it does follow, the longer token wins even if it has no closer of
+	// its own, which is how F#'s (*) is code and not the (* of a comment.
+	if node.Type == 0 && prevClosedNode != nil {
 		return prevClosedNode.Type, prevClosedDepth, prevClosedNode.Close
 	}
+	// A line comment that begins a longer token, such as Lua's -- in front of
+	// --[[ or Nim's # in front of ##[, still opens a comment when the rest of
+	// that token does not follow. The same goes for a complexity check, so
+	// Clojure's (if still counts in (if-let although (if-not is a check too,
+	// and Algol 68's IS in IS NIL although IS NOT is. Its length is reported
+	// the way a break just past it would be.
+	if node.Type == 0 && prevEnd > 0 {
+		return prevType, prevEnd, nil
+	}
 	return node.Type, depth, node.Close
+}
+
+// whole reports whether all of token is one token of the trie, which is the
+// case Match reports a length one short for: its walk runs off the end of the
+// slice with no byte left to stop on.
+func (root *Trie) whole(token []byte) bool {
+	node := root
+	for _, c := range token {
+		if node = node.Table[c]; node == nil {
+			return false
+		}
+	}
+
+	return node.Type != 0
 }

@@ -4,8 +4,9 @@ package processor
 
 import (
 	"bytes"
-	"hash"
+	"iter"
 	"os"
+	"path/filepath"
 	"regexp"
 	"runtime/debug"
 	"strings"
@@ -233,6 +234,54 @@ func countComplexityPostfix(fileJob *FileJob, index, offsetJump int, postfixExcl
 	fileJob.bumpCognitive()
 }
 
+// markCode classifies the bytes from start to end, both included, as code. A
+// complexity check is stepped over rather than walked a byte at a time, and the
+// bytes after its first are code all the same.
+func markCode(fileJob *FileJob, start, end int) {
+	if fileJob.ContentByteType == nil {
+		return
+	}
+
+	for i := start; i <= end; i++ {
+		fileJob.ContentByteType[i] = ByteTypeCode
+	}
+}
+
+// checkLength is how many bytes the complexity check found at index takes up.
+// That is the length Match reported, except for a check that runs to the very
+// end of the file, where Match comes up a byte short. Stepping that short left
+// the last byte to be read again on its own, which in Zen C counts the second ?
+// of a ?? that ends the file as a check of its own. It is also the length the
+// RPG and CL word checks are made against: a byte short, the F of an IF that
+// ends the file reads as the rest of a longer word and the IF is not counted.
+func checkLength(tokens *Trie, content []byte, index, offsetJump int) int {
+	if index+offsetJump == len(content)-1 && tokens.whole(content[index:]) {
+		return offsetJump + 1
+	}
+
+	return max(offsetJump, 1)
+}
+
+// countCheckOnLastByte counts a complexity check that sits on the last byte of
+// the file. The code scan stops a byte short of the end, leaving that byte to
+// the caller as the end of the line, so a check of one byte there, Rust's ? with
+// no newline after it, was never looked at. Only a check is looked for: a quote
+// or a comment opener on the last byte has no line left to change.
+func countCheckOnLastByte(fileJob *FileJob, index int, langFeatures LanguageFeature) {
+	switch tokenType, offsetJump, _ := langFeatures.Tokens.Match(fileJob.Content[index:]); tokenType {
+	case TComplexity:
+		length := checkLength(langFeatures.Tokens, fileJob.Content, index, offsetJump)
+		if (index == 0 || !isIdentifierContinue(fileJob.Content[index-1])) && ibmiComplexityToken(fileJob, index, length) {
+			fileJob.Complexity++
+			fileJob.bumpComplexityLine()
+			fileJob.bumpCognitive()
+		}
+
+	case TComplexityPostfix:
+		countComplexityPostfix(fileJob, index, offsetJump, langFeatures.PostfixExcludes)
+	}
+}
+
 // bumpComplexityLine adds one complexity tick to the line currently being
 // counted. No-op when TrackComplexityLines is off — ComplexityLine is left
 // empty by CountStats in that case, so there is no slot to bump.
@@ -348,7 +397,13 @@ func resetLineState(currentState int64, spliced bool, ignoreEscape bool) int64 {
 	return resetState(currentState)
 }
 
-func stringState(fileJob *FileJob, index int, endPoint int, endString []byte, currentState int64, ignoreEscape bool, escape byte) (int, int64) {
+func stringState(fileJob *FileJob, index int, endPoint int, endString []byte, currentState int64, ignoreEscape bool, escape byte, doubledQuote bool, closerEscapes []byte) (int, int64) {
+	// A closer that starts with a newline is a heredoc's, which only a whole
+	// line can match. The newline alone is the Zig line string, and is not.
+	if len(endString) > 1 && endString[0] == '\n' {
+		return heredocState(fileJob, index, endPoint, endString)
+	}
+
 	// It's not possible to enter this state without checking at least 1 byte so it is safe to check -1 here
 	// without checking if it is out of bounds first
 	for i := index; i < endPoint; i++ {
@@ -386,6 +441,36 @@ func stringState(fileJob *FileJob, index int, endPoint int, endString []byte, cu
 		// If we are in a literal string we want to ignore escapes OR we aren't checking for special ones
 		if ignoreEscape || !is_escaped {
 			if checkForMatchSingle(fileJob.Content[i], index, endPoint, endString, fileJob) {
+				if ignoreEscape && closerRunsOn(fileJob.Content, i, endPoint, endString) {
+					continue
+				}
+
+				// A closer with one of the language's escape bytes after it is an
+				// escape, such as the ''$ of a Nix indented string, so step over
+				// the closer and the byte together and keep reading the string.
+				if ignoreEscape && closerEscapedAt(fileJob.Content, i, endPoint, endString, closerEscapes) {
+					for j := i + 1; j <= i+len(endString); j++ {
+						if fileJob.ContentByteType != nil {
+							fileJob.ContentByteType[j] = ByteTypeString
+						}
+					}
+					i += len(endString)
+					index = i
+					continue
+				}
+
+				// A quote written twice is one quote of the string, so step over
+				// the pair rather than closing on the first of them and opening a
+				// new string on the second.
+				if ignoreEscape && doubledQuote && doubledCloserAt(fileJob.Content, i, endPoint, endString) {
+					i++
+					index = i
+					if fileJob.ContentByteType != nil {
+						fileJob.ContentByteType[i] = ByteTypeString
+					}
+					continue
+				}
+
 				// Skip past the whole end delimiter. For multi byte terminators such
 				// as the C++ raw string )" the trailing byte is itself a quote start,
 				// so leaving the cursor on it would re-open a new string. See #175.
@@ -395,6 +480,49 @@ func stringState(fileJob *FileJob, index int, endPoint int, endString []byte, cu
 	}
 
 	return index, currentState
+}
+
+// closerRunsOn reports whether the closer that matched at index has one more of
+// its own byte straight after it, for a closer that is three or more of the same
+// byte, such as the """ of a Kotlin raw string. A string like that has no
+// escape, so the only way it can end in a quote is a run of quotes longer than
+// the closer, and it is the end of the run that closes it: """a"""" holds a".
+// Closing at the start of the run would leave the extra quote to open a string
+// that runs on to the next one in the file. The caller steps on a byte and
+// matches again, which lands it on the end of the run.
+func closerRunsOn(content []byte, index, endPoint int, closer []byte) bool {
+	if len(closer) < 3 {
+		return false
+	}
+
+	last := closer[len(closer)-1]
+	for _, b := range closer {
+		if b != last {
+			return false
+		}
+	}
+
+	next := index + len(closer)
+
+	return next < endPoint && content[next] == last
+}
+
+// closerEscapedAt reports whether the closer that matched at index has one of
+// the language's closer escape bytes straight after it, which makes the two an
+// escape inside the string rather than its end. See Language.CloserEscapes.
+func closerEscapedAt(content []byte, index, endPoint int, closer []byte, escapes []byte) bool {
+	next := index + len(closer)
+
+	return len(escapes) != 0 && next < endPoint && bytes.IndexByte(escapes, content[next]) != -1
+}
+
+// doubledCloserAt reports whether the closer of one byte that matched at index
+// has a second one straight after it, which in a language that doubles its
+// quotes is a quote inside the string rather than its end: @"say ""hi""" holds
+// say "hi". A closer of more than one byte is never doubled, so the """ of a C#
+// raw string still closes on a run of quotes. See closerRunsOn.
+func doubledCloserAt(content []byte, index, endPoint int, closer []byte) bool {
+	return len(closer) == 1 && index+1 < endPoint && content[index+1] == closer[0]
 }
 
 // This is a special state check pretty much only ever used by Python codebases
@@ -447,7 +575,6 @@ func codeState(
 	endString []byte,
 	endComments [][]byte,
 	langFeatures LanguageFeature,
-	digest *hash.Hash,
 ) (int, int64, []byte, [][]byte, bool) {
 	// Hacky fix to https://github.com/boyter/scc/issues/181
 	if endPoint > len(fileJob.Content) {
@@ -458,12 +585,19 @@ func codeState(
 	// rather than only the ones it stopped on, so they keep the byte at a time
 	// scan. Neither is on in a normal count.
 	if Duplicates || fileJob.ContentByteType != nil {
-		return codeStateSlow(fileJob, index, endPoint, currentState, endString, endComments, langFeatures, digest)
+		return codeStateSlow(fileJob, index, endPoint, currentState, endString, endComments, langFeatures)
 	}
 
 	content := fileJob.Content
 	stop := langFeatures.TokenFirst
 	start := index
+
+	// The loop below stops a byte short of the end of the file, so the last
+	// byte is handed back here on its own once the line has run that far.
+	if index == endPoint && index == len(content)-1 {
+		countCheckOnLastByte(fileJob, index, langFeatures)
+		return index, currentState, endString, endComments, false
+	}
 
 	i := start
 	for ; i < endPoint; i++ {
@@ -507,10 +641,18 @@ func codeState(
 			return i, currentState, stringEnd, endComments, ignoreEscape
 
 		case TSlcomment:
-			// No word break check here, unlike blankState. A line that already
-			// holds code counts as code whether the token opened a comment on
-			// it or not, so the check buys nothing a line count can see, and
-			// this is the hottest switch in the program.
+			// A line that already holds code counts as code whether the token
+			// opened a comment on it or not, but a token spelled as a word still
+			// needs its word boundary. Otherwise the REM in x.Remove(0) would
+			// hide the rest of the line, its complexity and any string opened
+			// there that runs on to the next line.
+			if langFeatures.WordComments && !commentOpensHere(content, index, offsetJump) {
+				if i+offsetJump >= endPoint {
+					return index, currentState, endString, endComments, false
+				}
+				i += max(offsetJump, 1) - 1
+				continue
+			}
 			currentState = SCommentCode
 			return i, currentState, endString, endComments, false
 
@@ -518,13 +660,21 @@ func codeState(
 			if langFeatures.Nested || len(endComments) == 0 {
 				endComments = append(endComments, endString)
 				currentState = SMulticommentCode
-				i += offsetJump - 1
+				// max(offsetJump, 1) because Trie.Match reports the depth its
+				// walk reached, which is one short when the token runs to the
+				// very end of the slice it was handed: there is no byte left to
+				// stop on. For a token of a single byte that is zero, and the
+				// step back by one drove the index to -1 and crashed the count
+				// on a file ending in one. prepareString already clamps the same
+				// way for the same reason.
+				i += max(offsetJump, 1) - 1
 
 				return i, currentState, endString, endComments, false
 			}
 
 		case TComplexity:
-			if index == 0 || !isIdentifierContinue(content[index-1]) {
+			length := checkLength(langFeatures.Tokens, content, i, offsetJump)
+			if (index == 0 || !isIdentifierContinue(content[index-1])) && ibmiComplexityToken(fileJob, index, length) {
 				fileJob.Complexity++
 				fileJob.bumpComplexityLine()
 				fileJob.bumpCognitive()
@@ -532,24 +682,36 @@ func codeState(
 			// Skip past the matched token so a shorter token overlapping it
 			// (e.g. 為是 inside 恆為是) is not also counted. See #466.
 			//
-			// A jump that lands on or past the end leaves the byte at a time
-			// scan sitting on the token it just matched, so say so rather than
-			// falling out of the loop and reporting the last byte of the file.
-			if i+offsetJump >= endPoint {
-				return index, currentState, endString, endComments, false
-			}
-			i += offsetJump - 1
+			// A jump to the end falls out of the loop rather than going back to
+			// where the token began, which would have the next scan start inside
+			// it and count the 為是 after all when 恆為是 ends the last line.
+			i += length - 1
 
 		case TComplexityPostfix:
 			countComplexityPostfix(fileJob, index, offsetJump, langFeatures.PostfixExcludes)
+			// Skip past it for the same reason, so the ? that ends a ?? is not
+			// counted again in a language where ? is a check of its own.
+			i += checkLength(langFeatures.Tokens, content, i, offsetJump) - 1
+
+		case TCode:
+			if i+offsetJump >= endPoint {
+				return index, currentState, endString, endComments, false
+			}
+			i += max(offsetJump, 1) - 1
+
+		case THeredoc:
+			if closer, last := heredocCloser(content, i+len(heredocOpener)); closer != nil {
+				return last, SString, closer, endComments, true
+			}
+			i += len(heredocOpener) - 1
 		}
 	}
 
 	// The byte at a time scan reports the last byte it looked at, which after a
-	// run to the end is the one before endPoint. Skipping over bytes does not
-	// change which byte that is.
+	// run to the end is the one before endPoint, or endPoint itself when the
+	// loop got there by stepping over a check that ends the file.
 	if endPoint > start {
-		index = endPoint - 1
+		index = min(i, endPoint+1) - 1
 	}
 
 	return index, currentState, endString, endComments, false
@@ -566,8 +728,13 @@ func codeStateSlow(
 	endString []byte,
 	endComments [][]byte,
 	langFeatures LanguageFeature,
-	digest *hash.Hash,
 ) (int, int64, []byte, [][]byte, bool) {
+	// The last byte of the file, as in codeState.
+	if index == endPoint && index == len(fileJob.Content)-1 {
+		countCheckOnLastByte(fileJob, index, langFeatures)
+		return index, currentState, endString, endComments, false
+	}
+
 	for i := index; i < endPoint; i++ {
 		curByte := fileJob.Content[i]
 		index = i
@@ -586,14 +753,6 @@ func codeStateSlow(
 		}
 
 		if shouldProcess(curByte, langFeatures.ProcessMask) {
-			if Duplicates {
-				// Technically this is wrong because we skip bytes, so this is not a true
-				// hash of the file contents, but for duplicate files it shouldn't matter
-				// as both will skip the same way
-				digestible := []byte{fileJob.Content[index]}
-				(*digest).Write(digestible)
-			}
-
 			switch tokenType, offsetJump, endString := langFeatures.Tokens.Match(fileJob.Content[i:]); tokenType {
 			case TString:
 				// If we are in string state then check what sort of string so we know if docstring OR ignoreescape string
@@ -610,10 +769,11 @@ func codeStateSlow(
 				return i, currentState, stringEnd, endComments, ignoreEscape
 
 			case TSlcomment:
-				// No word break check here, unlike blankState. A line that already
-				// holds code counts as code whether the token opened a comment on
-				// it or not, so the check buys nothing a line count can see, and
-				// this is the hottest switch in the program.
+				// The same word boundary as codeState, see there.
+				if langFeatures.WordComments && !commentOpensHere(fileJob.Content, index, offsetJump) {
+					i += max(offsetJump, 1) - 1
+					continue
+				}
 				currentState = SCommentCode
 				return i, currentState, endString, endComments, false
 
@@ -621,23 +781,42 @@ func codeStateSlow(
 				if langFeatures.Nested || len(endComments) == 0 {
 					endComments = append(endComments, endString)
 					currentState = SMulticommentCode
-					i += offsetJump - 1
+					i += max(offsetJump, 1) - 1
 
 					return i, currentState, endString, endComments, false
 				}
 
 			case TComplexity:
-				if index == 0 || !isIdentifierContinue(fileJob.Content[index-1]) {
+				length := checkLength(langFeatures.Tokens, fileJob.Content, i, offsetJump)
+				if (index == 0 || !isIdentifierContinue(fileJob.Content[index-1])) && ibmiComplexityToken(fileJob, index, length) {
 					fileJob.Complexity++
 					fileJob.bumpComplexityLine()
 					fileJob.bumpCognitive()
 				}
 				// Skip past the matched token so a shorter token overlapping it
-				// (e.g. 為是 inside 恆為是) is not also counted. See #466.
-				i += offsetJump - 1
+				// (e.g. 為是 inside 恆為是) is not also counted. See #466. index
+				// follows the jump, so a loop that ends here reports where it
+				// landed, as codeState does. The bytes stepped over are code.
+				end := i + length - 1
+				markCode(fileJob, i+1, end)
+				i, index = end, end
 
 			case TComplexityPostfix:
 				countComplexityPostfix(fileJob, index, offsetJump, langFeatures.PostfixExcludes)
+				// Stepped over as in codeState. index follows the jump, so a loop
+				// that ends here reports where it landed, as codeState does.
+				end := i + checkLength(langFeatures.Tokens, fileJob.Content, i, offsetJump) - 1
+				markCode(fileJob, i+1, end)
+				i, index = end, end
+
+			case TCode:
+				i += max(offsetJump, 1) - 1
+
+			case THeredoc:
+				if closer, last := heredocCloser(fileJob.Content, i+len(heredocOpener)); closer != nil {
+					return last, SString, closer, endComments, true
+				}
+				i += len(heredocOpener) - 1
 			}
 		}
 	}
@@ -674,7 +853,7 @@ func commentState(fileJob *FileJob, index int, endPoint int, currentState int64,
 				}
 			}
 
-			i += offsetJump - 1
+			i += max(offsetJump, 1) - 1
 			return i, currentState, endString, endComments
 		}
 		// Check if we are entering another multiline comment
@@ -682,7 +861,7 @@ func commentState(fileJob *FileJob, index int, endPoint int, currentState int64,
 		if langFeatures.Nested || len(endComments) == 0 {
 			if ok, offsetJump, endString := langFeatures.MultiLineComments.Match(fileJob.Content[i:]); ok != 0 {
 				endComments = append(endComments, endString)
-				i += offsetJump - 1
+				i += max(offsetJump, 1) - 1
 
 				return i, currentState, endString, endComments
 			}
@@ -719,7 +898,7 @@ func blankState(
 		if langFeatures.Nested || len(endComments) == 0 {
 			endComments = append(endComments, endString)
 			currentState = SMulticomment
-			index += offsetJump - 1
+			index += max(offsetJump, 1) - 1
 			if fileJob.ContentByteType != nil {
 				fileJob.ContentByteType[index] = ByteTypeComment
 			}
@@ -762,21 +941,46 @@ func blankState(
 		if fileJob.ContentByteType != nil {
 			fileJob.ContentByteType[index] = ByteTypeCode
 		}
-		if index == 0 || !isIdentifierContinue(fileJob.Content[index-1]) {
+		length := checkLength(langFeatures.Tokens, fileJob.Content, index, offsetJump)
+		if (index == 0 || !isIdentifierContinue(fileJob.Content[index-1])) && ibmiComplexityToken(fileJob, index, length) {
 			fileJob.Complexity++
 			fileJob.bumpComplexityLine()
 			fileJob.bumpCognitive()
 		}
 		// Skip past the matched token so a shorter token overlapping it
-		// (e.g. 為是 inside 恆為是) is not also counted. See #466.
-		index += offsetJump - 1
+		// (e.g. 為是 inside 恆為是) is not also counted. See #466. The bytes
+		// stepped over are code.
+		end := index + length - 1
+		markCode(fileJob, index, end)
+		index = end
 
 	case TComplexityPostfix:
+		currentState = SCode
+		countComplexityPostfix(fileJob, index, offsetJump, langFeatures.PostfixExcludes)
+		end := index + checkLength(langFeatures.Tokens, fileJob.Content, index, offsetJump) - 1
+		markCode(fileJob, index, end)
+		index = end
+
+	case TCode:
 		currentState = SCode
 		if fileJob.ContentByteType != nil {
 			fileJob.ContentByteType[index] = ByteTypeCode
 		}
-		countComplexityPostfix(fileJob, index, offsetJump, langFeatures.PostfixExcludes)
+		index += max(offsetJump, 1) - 1
+
+	case THeredoc:
+		if closer, last := heredocCloser(fileJob.Content, index+len(heredocOpener)); closer != nil {
+			currentState = SString
+			if fileJob.ContentByteType != nil {
+				fileJob.ContentByteType[index] = ByteTypeString
+			}
+			return last, currentState, closer, endComments, true
+		}
+		currentState = SCode
+		if fileJob.ContentByteType != nil {
+			fileJob.ContentByteType[index] = ByteTypeCode
+		}
+		index += len(heredocOpener) - 1
 
 	default:
 		currentState = SCode
@@ -824,6 +1028,157 @@ func rawStringEnd(content []byte, index int, terminator byte) ([]byte, int) {
 	}
 
 	return nil, -1
+}
+
+const heredocOpener = "<<"
+
+// heredocCloser reads the word a heredoc names for its closer. after is the
+// first byte past the <<. The closer that comes back is the word behind a
+// newline, or behind a newline and a tab for the <<- form that lets the closer
+// be indented with tabs, and stringState hands a closer of that shape to
+// heredocState. The second return is the last byte of the word as written,
+// quote included, or -1 when there is no heredoc here.
+//
+// A << with no word after it is a shift in an arithmetic expansion, and a third
+// < makes a here-string, so neither is one. A word with no line anywhere below
+// it to close it is not taken either: $((1 << n)) reads like a heredoc named n,
+// and opening one there would count the rest of the file as a string.
+func heredocCloser(content []byte, after int) ([]byte, int) {
+	if after >= len(content) || content[after] == '<' {
+		return nil, -1
+	}
+
+	tabs := false
+	if content[after] == '-' {
+		tabs = true
+		after++
+	}
+
+	for after < len(content) && (content[after] == ' ' || content[after] == '\t') {
+		after++
+	}
+
+	if after >= len(content) {
+		return nil, -1
+	}
+
+	var word []byte
+	last := -1
+	switch content[after] {
+	case '\'', '"':
+		quote := content[after]
+		for i := after + 1; i < len(content) && content[i] != '\n'; i++ {
+			if content[i] == quote {
+				word, last = content[after+1:i], i
+				break
+			}
+		}
+	default:
+		start := after
+		if content[start] == '\\' {
+			start++
+		}
+		// A word that opens with a digit is a shift by a number, as in 1<<2.
+		if start < len(content) && isIdentifierContinue(content[start]) && (content[start] < '0' || content[start] > '9') {
+			i := start
+			for i < len(content) && isIdentifierContinue(content[i]) {
+				i++
+			}
+			word, last = content[start:i], i-1
+		}
+	}
+
+	if len(word) == 0 || !heredocClosedBelow(content, last+1, word, tabs) {
+		return nil, -1
+	}
+
+	closer := make([]byte, 0, len(word)+2)
+	closer = append(closer, '\n')
+	if tabs {
+		closer = append(closer, '\t')
+	}
+
+	return append(closer, word...), last
+}
+
+// heredocClosedBelow reports whether a line from index on holds the closer
+// word and nothing else.
+func heredocClosedBelow(content []byte, index int, word []byte, tabs bool) bool {
+	for index < len(content) {
+		found := bytes.Index(content[index:], word)
+		if found == -1 {
+			return false
+		}
+
+		index += found
+		if heredocClosesAt(content, index, word, tabs) {
+			return true
+		}
+		index++
+	}
+
+	return false
+}
+
+// heredocClosesAt reports whether the word at index is a heredoc closer: alone
+// on its line, with nothing before it, or only tabs for the <<- form, and
+// nothing after it but the line ending.
+func heredocClosesAt(content []byte, index int, word []byte, tabs bool) bool {
+	if !bytes.HasPrefix(content[index:], word) {
+		return false
+	}
+
+	before := index - 1
+	for tabs && before >= 0 && content[before] == '\t' {
+		before--
+	}
+	if before >= 0 && content[before] != '\n' {
+		return false
+	}
+
+	end := index + len(word)
+	if end < len(content) && content[end] == '\r' {
+		end++
+	}
+
+	return end >= len(content) || content[end] == '\n'
+}
+
+// heredocState is stringState for the body of a heredoc, whose closer can only
+// be a whole line. A line that is not the closer is all string, so the scan
+// runs to its newline in one step, stopping where stringState would.
+func heredocState(fileJob *FileJob, index int, endPoint int, closer []byte) (int, int64) {
+	word, tabs := closer[1:], false
+	if word[0] == '\t' {
+		word, tabs = word[1:], true
+	}
+
+	closes := heredocClosesAt(fileJob.Content, index, word, tabs)
+
+	// Where stringState would stop: on the last byte of the closer, on the
+	// newline, or on the byte before endPoint when the line runs to it.
+	stop := index
+	switch {
+	case closes:
+		stop = index + len(word) - 1
+	case index < endPoint:
+		stop = endPoint - 1
+		if j := bytes.IndexByte(fileJob.Content[index:endPoint], '\n'); j >= 0 {
+			stop = index + j
+		}
+	}
+
+	if fileJob.ContentByteType != nil {
+		for i := index; i <= stop; i++ {
+			fileJob.ContentByteType[i] = ByteTypeString
+		}
+	}
+
+	if closes {
+		return stop, SCode
+	}
+
+	return stop, SString
 }
 
 // Advance over a string prefix and report whether escapes are literal. The
@@ -884,19 +1239,76 @@ func prepareString(langFeatures LanguageFeature, fileJob *FileJob, index, tokenL
 	return index + max(tokenLength, 1) - 1, ignoreEscape, endString
 }
 
+// headerComments tracks comment-only lines before the first code line.
+// Unique-line and character statistics also need their physical line numbers.
+type headerComments struct {
+	count  int64
+	ranges []LineRange
+}
+
+func (h *headerComments) record(code, first, count int64) {
+	if h == nil || code != 0 {
+		return
+	}
+	h.count += count
+	if UlocMode || MaxMean {
+		h.recordRange(int(first), int(count))
+	}
+}
+
+func (h *headerComments) recordRange(first, count int) {
+	if n := len(h.ranges); n > 0 {
+		previous := &h.ranges[n-1]
+		if previous.Start+previous.Count == first {
+			previous.Count += count
+			return
+		}
+	}
+	h.ranges = append(h.ranges, LineRange{Start: first, Count: count})
+}
+
+func (job *FileJob) reportedLines() iter.Seq[string] {
+	content := string(job.Content)
+	if h := job.headerComments; h != nil && len(h.ranges) > 0 {
+		ranges := h.ranges
+		var blanks strings.Builder
+		lineNumber := 0
+		for line := range strings.Lines(content) {
+			lineNumber++
+			content = content[len(line):]
+			if lineNumber < ranges[0].Start {
+				blanks.WriteString(line)
+			} else if lineNumber+1 == ranges[0].Start+ranges[0].Count {
+				ranges = ranges[1:]
+				if len(ranges) == 0 {
+					break
+				}
+			}
+		}
+		if blanks.Len() > 0 {
+			blanks.WriteString(content)
+			content = blanks.String()
+		}
+		if len(content) == 0 {
+			return strings.Lines("")
+		}
+	}
+	return strings.SplitSeq(strings.TrimRight(content, "\n"), "\n")
+}
+
 // CountStats will process the fileJob
 // If the file contains anything even just a newline its line count should be >= 1.
 // If the file has a size of 0 its line count should be 0.
 // Newlines belong to the line they started on so a file of \n means only 1 line
 // This is the 'hot' path for the application and needs to be as fast as possible
 func CountStats(fileJob *FileJob) {
+	fileJob.headerComments = nil
 	// For determining duplicates we need the below. The reason for creating
 	// the byte array here is to avoid GC pressure. MD5 is in the standard library
 	// and is fast enough to not warrant murmur3 hashing. No need to be
 	// crypto secure here either so no need to eat the performance cost of a better
 	// hash method
 	if Duplicates {
-		fileJob.Hash, _ = blake2b.New256(nil)
 	}
 
 	// If the file has a length of 0 it is empty then we say it has no lines
@@ -946,6 +1358,18 @@ func CountStats(fileJob *FileJob) {
 		fileJob.ContentByteType = make([]byte, fileJob.Bytes)
 	}
 
+	if IgnoreHeaderComments {
+		fileJob.headerComments = &headerComments{}
+		// Keep physical line numbers for callbacks, per-line complexity and the
+		// large-file cutoff. A file stopped by the cutoff has nil Content.
+		defer func() {
+			if fileJob.Content != nil {
+				fileJob.Lines -= fileJob.headerComments.count
+				fileJob.Comment -= fileJob.headerComments.count
+			}
+		}()
+	}
+
 	bomSkip := checkBomSkip(fileJob)
 
 	// The main loop lives in its own function so a language with a counter of
@@ -953,31 +1377,28 @@ func CountStats(fileJob *FileJob) {
 	// reports whether it ran to the end of the file: a binary marker, a large
 	// file cut short or a callback asking to stop all end the count there and
 	// the work below is not wanted.
-	switch {
-	case useJavaCounter(fileJob):
-		if !countLoopJava(fileJob, bomSkip, endPoint) {
+	if count := counterFor(fileJob); count != nil {
+		if !count(fileJob, bomSkip, endPoint) {
 			return
 		}
-	case useCCounter(fileJob):
-		if !countLoopC(fileJob, bomSkip, endPoint, fileJob.Language == "C Header") {
+	} else if fileJob.Language != "IBM i DDS" && noTokensAtAll(langFeatures) && specialisedCounterEligible(fileJob) {
+		if !countLoopNoTokens(fileJob, bomSkip, endPoint) {
 			return
 		}
-	default:
-		if !countLoopGeneric(fileJob, langFeatures, bomSkip, endPoint, currentState, endString, endComments, ignoreEscape) {
-			return
-		}
+	} else if !countLoopGeneric(fileJob, langFeatures, bomSkip, endPoint, currentState, endString, endComments, ignoreEscape) {
+		return
 	}
 
 	if UlocMode {
 		uloc := map[string]struct{}{}
-		for l := range strings.SplitSeq(strings.TrimRight(string(fileJob.Content), "\n"), "\n") {
+		for l := range fileJob.reportedLines() {
 			uloc[l] = struct{}{}
 		}
 		fileJob.Uloc = len(uloc)
 	}
 
 	if MaxMean {
-		for l := range strings.SplitSeq(strings.TrimRight(string(fileJob.Content), "\n"), "\n") {
+		for l := range fileJob.reportedLines() {
 			fileJob.LineLength = append(fileJob.LineLength, len(l))
 		}
 	}
@@ -1122,7 +1543,7 @@ func startFileJobProducer(potentialFilesQueue chan []*gocodewalker.File, filePat
 				continue
 			}
 
-			if fileJob := newFileJob(f, f, fileInfo); fileJob != nil {
+			if fileJob := newFileJob(f, filepath.Base(f), fileInfo); fileJob != nil {
 				fileListQueue <- fileJob
 			}
 		}
@@ -1203,6 +1624,17 @@ func (ctx processorContext) fileProcessorWorker(input chan *FileJob, output chan
 func (ctx processorContext) processFile(job *FileJob) bool {
 	fileStartTime := makeTimestampNano()
 
+	// UTF-16 with a BOM is counted as the UTF-8 it decodes to, from language
+	// detection on, so every step sees the same text. The counters walk
+	// job.Bytes as the content length, so it follows the decoded text while
+	// counting and goes back to the size on disk for the report.
+	if decoded, ok := decodeUTF16BOM(job.Content); ok {
+		diskBytes := job.Bytes
+		job.Content = decoded
+		job.Bytes = int64(len(decoded))
+		defer func() { job.Bytes = diskBytes }()
+	}
+
 	contents := job.Content
 
 	// Needs to always run to ensure the language is set
@@ -1238,8 +1670,27 @@ func (ctx processorContext) processFile(job *FileJob) bool {
 	CountStats(job)
 
 	if Duplicates {
+		// Over the whole of the file, not the bytes the counter happened to
+		// look at. The digest used to be fed a byte at a time from codeState,
+		// which skipped comments and whitespace, so two files with the same
+		// code and different comments hashed alike without counting alike.
+		// Which of them survived was then whichever worker got here first, and
+		// the totals moved from run to run: the same tree answered ten
+		// different line counts in ten runs.
+		//
+		// The language goes in with the bytes because the bytes alone do not
+		// say what they count as. examples/language holds test.tf and
+		// test.tofu, which are byte for byte the same file, and Terraform reads
+		// 23 branches in it where OpenTofu reads 25. Hashing content alone made
+		// them duplicates of each other and kept whichever arrived first, so
+		// one run in ten reported the other one's complexity. With the language
+		// in the digest a duplicate set is a set of files that count
+		// identically, which is what lets it not matter which one is kept.
+		sum := blake2b.Sum256(job.Content)
+		keyed := blake2b.Sum256(append([]byte(job.Language+"\x00"), sum[:]...))
+		jobHash := keyed[:]
+
 		duplicates.mux.Lock()
-		jobHash := job.Hash.Sum(nil)
 		if duplicates.Check(job.Bytes, jobHash) {
 			printWarnF("skipping duplicate file: %s", job.Location)
 			duplicates.mux.Unlock()
@@ -1277,7 +1728,7 @@ func (ctx processorContext) processFile(job *FileJob) bool {
 	if UlocMode {
 		ulocMutex.Lock()
 
-		for l := range strings.SplitSeq(strings.TrimRight(string(job.Content), "\n"), "\n") {
+		for l := range job.reportedLines() {
 			ulocGlobalCount[l] = struct{}{}
 
 			_, ok := ulocLanguageCount[job.Language]
@@ -1348,6 +1799,15 @@ func countLoopGeneric(fileJob *FileJob, langFeatures LanguageFeature, bomSkip, e
 	needIndent := true
 
 	content := fileJob.Content
+	rpg := fileJob.Language == "RPG" || fileJob.Language == "RPGLE" || fileJob.Language == "SQLRPGLE"
+	cobol := fileJob.Language == "COBOL"
+	fixedColumns := cobol || fileJob.Language == "IBM i DDS" || (rpg && (fileJob.Language == "RPG" || !rpgFullyFree(content[bomSkip:])))
+	sequenceColumns := 5
+	if cobol {
+		sequenceColumns = 6
+	}
+	nextFixed, formatChanged := false, false
+	rpgData := false
 	// Hoisted because neither changes for the life of the loop and both are
 	// read on every byte of the file.
 	byteType := fileJob.ContentByteType
@@ -1355,10 +1815,28 @@ func countLoopGeneric(fileJob *FileJob, langFeatures LanguageFeature, bomSkip, e
 
 	for index := bomSkip; index < total; index++ {
 		curByte := content[index]
+		if index == lineStart {
+			if cobol {
+				nextFixed, formatChanged = cobolSourceFormat(content[index:])
+			}
+			if rpg && (index != bomSkip || fixedColumns) && bytes.HasPrefix(content[index:], []byte("**")) {
+				rpgData = true
+				fixedColumns = false
+			}
+		}
+		if fixedColumns {
+			if index == lineStart && currentState == SBlank && ((!cobol && rpgCommentLine(content[index:])) || (cobol && cobolCommentLine(content[index:]))) {
+				currentState = SComment
+			}
+			// Ignore the sequence area; COBOL also reserves column 7 for indicators.
+			if (index-lineStart < sequenceColumns || (cobol && (index-lineStart >= 72 || (index-lineStart == 6 && currentState != SComment)))) && curByte != '\n' {
+				curByte = ' '
+			}
+		}
 
 		if byteType != nil {
 			byteType[index] = stateToByteType(currentState)
-		} else if index < endPoint && isBlankRun[curByte] {
+		} else if !fixedColumns && index < endPoint && isBlankRun[curByte] {
 			// A run of spaces, tabs and carriage returns changes nothing: no
 			// state moves, no line ends, and the only byte of it the loop has
 			// anything to say about is the last. Walking it a byte at a time
@@ -1378,6 +1856,9 @@ func countLoopGeneric(fileJob *FileJob, langFeatures LanguageFeature, bomSkip, e
 		// changing anything in here and profile/measure afterwards!
 		// NB that the order of the if statements matters and has been set to what in benchmarks is most efficient
 		if !isWhitespace(curByte) {
+			if rpgData {
+				currentState = SCode
+			}
 
 			// At the first non-whitespace byte of a code-bearing line, update the
 			// indent stack so complexity tokens on this line are weighted by their
@@ -1404,6 +1885,9 @@ func countLoopGeneric(fileJob *FileJob, langFeatures LanguageFeature, bomSkip, e
 
 			switch currentState {
 			case SCode:
+				if rpgData {
+					break
+				}
 				index, currentState, endString, endComments, ignoreEscape = codeState(
 					fileJob,
 					index,
@@ -1412,10 +1896,9 @@ func countLoopGeneric(fileJob *FileJob, langFeatures LanguageFeature, bomSkip, e
 					endString,
 					endComments,
 					langFeatures,
-					&fileJob.Hash,
 				)
 			case SString:
-				index, currentState = stringState(fileJob, index, endPoint, endString, currentState, ignoreEscape, langFeatures.Escape)
+				index, currentState = stringState(fileJob, index, endPoint, endString, currentState, ignoreEscape, langFeatures.Escape, langFeatures.DoubledQuote, langFeatures.CloserEscapes)
 			case SDocString:
 				// For a docstring we can either move into blank in which case we count it as a docstring
 				// or back into code in which case it should be counted as code
@@ -1430,6 +1913,32 @@ func countLoopGeneric(fileJob *FileJob, langFeatures LanguageFeature, bomSkip, e
 					endString,
 					langFeatures,
 				)
+			case SComment, SCommentCode:
+				// A line comment runs to the end of the line and nothing in it
+				// can move the state, so the only byte of it the loop has
+				// anything to say about is the newline that ends it. Before
+				// this case existed the switch had none for either comment
+				// state and every byte of a line comment walked the whole loop
+				// body to do nothing at all, which on a tree of LLVM IR was
+				// nine tenths of every iteration the loop ran.
+				// byteType wants a classification written for every byte
+				// of the file, so the skip is only for a plain count.
+				if byteType == nil {
+					if j := bytes.IndexByte(content[index:endPoint], '\n'); j >= 0 {
+						index += j
+					} else {
+						// endPoint is Bytes-1, so landing on it lands on the
+						// last byte of the file and the line-end test below
+						// takes it. This is only here to save the iterations
+						// between here and there - dropping it answers the
+						// same, a byte at a time - but it is the one line that
+						// puts index somewhere the walk did not. Were endPoint
+						// ever to become len(content), it would jump the loop
+						// past its own bound and the count would stop early
+						// with no error, so the two have to move together.
+						index = endPoint
+					}
+				}
 			case SBlank, SMulticommentBlank:
 				// From blank we can move into comment, move into a multiline comment
 				// or move into code but we can only do one.
@@ -1466,8 +1975,16 @@ func countLoopGeneric(fileJob *FileJob, langFeatures LanguageFeature, bomSkip, e
 		// This means the end of processing the line so calculate the stats according to what state
 		// we are currently in
 		if curByte == '\n' || index >= endPoint {
+			if rpg && fixedColumns && !rpgData && !Complexity && currentState != SComment && fixedRPGDecision(fileJob.Language, content[lineStart:index+1]) {
+				fileJob.Complexity++
+				fileJob.bumpComplexityLine()
+				fileJob.bumpCognitive()
+			}
 			fileJob.Lines++
-			if Cognitive {
+			if cobol && formatChanged {
+				fixedColumns = nextFixed
+			}
+			if Cognitive || fixedColumns || rpg || cobol {
 				lineStart = index + 1
 				needIndent = true
 			}
@@ -1500,6 +2017,12 @@ func countLoopGeneric(fileJob *FileJob, langFeatures LanguageFeature, bomSkip, e
 				} else {
 					currentState = resetState(currentState)
 				}
+				// A string that the newline closes, such as a Zig \\ line, ends
+				// with its line. stringState stops on every newline before it
+				// looks for a closer, so it never closes one itself.
+				if currentState == SString && len(endString) == 1 && endString[0] == '\n' {
+					currentState = SBlank
+				}
 				if fileJob.Callback != nil {
 					if !fileJob.Callback.ProcessLine(fileJob, fileJob.Lines, LINE_CODE) {
 						return false
@@ -1510,6 +2033,7 @@ func countLoopGeneric(fileJob *FileJob, langFeatures LanguageFeature, bomSkip, e
 					printTraceF("%s line %d ended with state: %d: counted as code", fileJob.Location, fileJob.Lines, currentState)
 				}
 			case SComment, SMulticomment, SMulticommentBlank:
+				fileJob.headerComments.record(fileJob.Code, fileJob.Lines, 1)
 				fileJob.Comment++
 				if langFeatures.LineSplice {
 					currentState = resetLineState(currentState, spliced, ignoreEscape)
@@ -1537,6 +2061,7 @@ func countLoopGeneric(fileJob *FileJob, langFeatures LanguageFeature, bomSkip, e
 					printTraceF("%s line %d ended with state: %d: counted as blank", fileJob.Location, fileJob.Lines, currentState)
 				}
 			case SDocString:
+				fileJob.headerComments.record(fileJob.Code, fileJob.Lines, 1)
 				fileJob.Comment++
 				if fileJob.Callback != nil {
 					if !fileJob.Callback.ProcessLine(fileJob, fileJob.Lines, LINE_COMMENT) {
@@ -1547,6 +2072,11 @@ func countLoopGeneric(fileJob *FileJob, langFeatures LanguageFeature, bomSkip, e
 					// Same as above
 					printTraceF("%s line %d ended with state: %d: counted as comment", fileJob.Location, fileJob.Lines, currentState)
 				}
+			}
+			// COBOL literal continuation is indicated on the next source record;
+			// it must not hide that record's comment or blank indicator.
+			if cobol && currentState == SString {
+				currentState = SBlank
 			}
 		}
 	}
