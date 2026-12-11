@@ -202,6 +202,58 @@ func TestIsDeclarationLine_C(t *testing.T) {
 	}
 }
 
+// scc reports .h files as "C Header"; they must get declaration detection
+// or --only-declarations silently drops type definitions in headers (#35).
+func TestIsDeclarationLine_CHeader(t *testing.T) {
+	cases := []struct {
+		line string
+		want bool
+	}{
+		{"#define MAX 100", true},
+		{"typedef int myint;", true},
+		{"struct eventfd_ctx {", true},
+		{"enum color {", true},
+		{"union data {", true},
+		{"extern int errno;", true},
+		{"printf(x);", false},
+	}
+
+	for _, tc := range cases {
+		got := IsDeclarationLine([]byte(tc.line), "C Header")
+		if got != tc.want {
+			t.Errorf("IsDeclarationLine(%q, C Header) = %v, want %v", tc.line, got, tc.want)
+		}
+	}
+
+	if !HasDeclarationPatterns("C Header") {
+		t.Error("HasDeclarationPatterns(C Header) = false, want true")
+	}
+}
+
+func TestIsDeclarationLine_ObjectiveC(t *testing.T) {
+	cases := []struct {
+		line string
+		want bool
+		lang string
+	}{
+		{"@interface Foo : NSObject", true, "Objective C"},
+		{"@protocol Bar <NSObject>", true, "Objective C"},
+		{"@implementation Foo", true, "Objective C"},
+		{"struct foo {", true, "Objective C"},
+		{"[foo doThing];", false, "Objective C"},
+		{"@interface Foo : NSObject", true, "Objective C++"},
+		{"class Foo {", true, "Objective C++"},
+		{"@implementation Foo", true, "Objective C++"},
+	}
+
+	for _, tc := range cases {
+		got := IsDeclarationLine([]byte(tc.line), tc.lang)
+		if got != tc.want {
+			t.Errorf("IsDeclarationLine(%q, %s) = %v, want %v", tc.line, tc.lang, got, tc.want)
+		}
+	}
+}
+
 func TestIsDeclarationLine_CPP(t *testing.T) {
 	cases := []struct {
 		line string
