@@ -214,14 +214,6 @@ func initialModel(cfg *Config) model {
 	si.Focus()
 	si.CharLimit = 256
 
-	// When launched with search terms (cs --tui "query") pre-populate the
-	// input and bump searchSeq so Init() can trigger the first search.
-	var initialSeq int
-	if q := strings.TrimSpace(strings.Join(cfg.SearchString, " ")); q != "" {
-		si.SetValue(q)
-		initialSeq = 1
-	}
-
 	sn := textinput.New()
 	sn.Placeholder = ""
 	sn.Prompt = ""
@@ -236,17 +228,11 @@ func initialModel(cfg *Config) model {
 		focusIndex:   0,
 		snippetMode:  cfg.SnippetMode,
 		searchCache:  NewSearchCache(),
-		searchSeq:    initialSeq,
 	}
 }
 
 func (m model) Init() tea.Cmd {
-	cmds := []tea.Cmd{tea.EnterAltScreen, textinput.Blink}
-	// Pre-populated query (cs --tui "query"): run the search immediately
-	if strings.TrimSpace(m.searchInput.Value()) != "" {
-		cmds = append(cmds, makeDebounceCmd(m.searchSeq, m.searchInput.Value()))
-	}
-	return tea.Batch(cmds...)
+	return tea.Batch(tea.EnterAltScreen, textinput.Blink)
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {

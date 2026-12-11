@@ -154,33 +154,3 @@ func TestCodeFilterLabel(t *testing.T) {
 		t.Errorf("expected 'only-strings', got %q", got)
 	}
 }
-
-func TestInitialModelPrePopulatesQuery(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.SearchString = []string{"/data.*code/"}
-
-	m := initialModel(&cfg)
-
-	if got := m.searchInput.Value(); got != "/data.*code/" {
-		t.Errorf("searchInput = %q, want %q", got, "/data.*code/")
-	}
-	if m.searchSeq != 1 {
-		t.Errorf("searchSeq = %d, want 1 so Init() triggers the first search", m.searchSeq)
-	}
-}
-
-func TestInitialModelEmptyQuery(t *testing.T) {
-	cfg := DefaultConfig()
-
-	m := initialModel(&cfg)
-
-	if got := m.searchInput.Value(); got != "" {
-		t.Errorf("searchInput = %q, want empty", got)
-	}
-	if m.searchSeq != 0 {
-		t.Errorf("searchSeq = %d, want 0 (no initial search)", m.searchSeq)
-	}
-	if m.Init() == nil {
-		t.Error("Init() should still return a command (blink/alt-screen)")
-	}
-}

@@ -30,8 +30,7 @@ func main() {
 			"optionally combined with regular expressions.\n" +
 			"\n" +
 			"Works via command line where passed in arguments are the search terms\n" +
-			"or in a TUI mode with no arguments. Use --tui with search terms to\n" +
-			"start the TUI with the query pre-populated. Can also run in HTTP mode with\n" +
+			"or in a TUI mode with no arguments. Can also run in HTTP mode with\n" +
 			"the -d or --http-server flag.\n" +
 			"\n" +
 			"Searches by default use AND boolean syntax for all terms\n" +
@@ -137,12 +136,6 @@ func main() {
 			if cfg.MCPLockDir && !cfg.MCPServer {
 				fmt.Fprintf(os.Stderr, "warning: --mcp-lock-dir has no effect without --mcp\n")
 			}
-			if cfg.TUI && cfg.MCPServer {
-				fmt.Fprintf(os.Stderr, "warning: --tui is ignored when --mcp is set\n")
-			}
-			if cfg.TUI && cfg.HttpServer {
-				fmt.Fprintf(os.Stderr, "warning: --tui is ignored when --http-server is set\n")
-			}
 
 			if cfg.MCPServer {
 				if cfg.GitSync {
@@ -156,7 +149,7 @@ func main() {
 					defer stopSync()
 				}
 				StartHttpServer(&cfg)
-			} else if len(cfg.SearchString) != 0 && !cfg.TUI {
+			} else if len(cfg.SearchString) != 0 {
 				if cfg.GitSync {
 					fmt.Fprintf(os.Stderr, "warning: --git-sync is ignored in console mode (not a long-running process)\n")
 				}
@@ -522,12 +515,6 @@ func main() {
 		"git-sync-workers",
 		1,
 		"number of concurrent git pull workers",
-	)
-	flags.BoolVar(
-		&cfg.TUI,
-		"tui",
-		false,
-		"force TUI mode even when search terms are given, pre-populating the query field",
 	)
 
 	if err := rootCmd.Execute(); err != nil {
