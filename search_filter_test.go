@@ -3,10 +3,48 @@
 package main
 
 import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/boyter/scc/v4/processor"
 )
+
+func TestDoSearchLanguageFilterDoesNotCarryOver(t *testing.T) {
+	initLanguageDatabase()
+	cfg := DefaultConfig()
+	cfg.Directory = t.TempDir()
+	cfg.MaxReadSizeBytes = 1024
+	for _, name := range []string{"first.go", "second.py"} {
+		if err := os.WriteFile(filepath.Join(cfg.Directory, name), []byte("needle\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, tc := range []struct {
+		language string
+		want     string
+	}{
+		{"Go", "first.go"},
+		{"Python", "second.py"},
+	} {
+		cfg.LanguageTypes = []string{tc.language}
+		results, _, err := DoSearch(context.Background(), &cfg, "needle", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for result := range results {
+			names = append(names, result.Filename)
+		}
+		slices.Sort(names)
+		if !slices.Equal(names, []string{tc.want}) {
+			t.Fatalf("%s language search returned %v, want [%s]", tc.language, names, tc.want)
+		}
+	}
+}
 
 func TestFilterMatchLocations_OnlyCode_KeepsCodeMatches(t *testing.T) {
 	bt := make([]byte, 20)

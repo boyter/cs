@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -91,9 +92,9 @@ func DoSearch(ctx context.Context, cfg *Config, query string, cache *SearchCache
 	ast = search.PlanAST(ast)
 
 	// Resolve language types to extensions
+	extensions := cfg.AllowListExtensions
 	if len(cfg.LanguageTypes) > 0 {
-		langExts := languageExtensions(cfg.LanguageTypes)
-		cfg.AllowListExtensions = append(cfg.AllowListExtensions, langExts...)
+		extensions = slices.Concat(extensions, languageExtensions(cfg.LanguageTypes))
 	}
 
 	// Determine walk directory
@@ -118,7 +119,7 @@ func DoSearch(ctx context.Context, cfg *Config, query string, cache *SearchCache
 	var walkerToTerminate *gocodewalker.FileWalker
 	cacheQuery := cfg.ContentFilterCachePrefix() + query
 	if cache != nil {
-		if cachedFiles, ok := cache.FindPrefixFiles(dir, cfg.AllowListExtensions, cacheQuery); ok {
+		if cachedFiles, ok := cache.FindPrefixFiles(dir, extensions, cacheQuery); ok {
 			go func() {
 				defer close(fileQueue)
 				for _, loc := range cachedFiles {
@@ -139,7 +140,7 @@ func DoSearch(ctx context.Context, cfg *Config, query string, cache *SearchCache
 	// Set up file walker (cache miss or no cache)
 	{
 		walker := gocodewalker.NewParallelFileWalker([]string{dir}, fileQueue)
-		walker.AllowListExtensions = cfg.AllowListExtensions
+		walker.AllowListExtensions = extensions
 		walker.IgnoreIgnoreFile = cfg.IgnoreIgnoreFile
 		walker.IgnoreGitIgnore = cfg.IgnoreGitIgnore
 		walker.LocationExcludePattern = cfg.LocationExcludePattern
@@ -344,7 +345,7 @@ startWorkers:
 
 		// Populate cache with matched file locations
 		if cache != nil && len(matchedLocations) > 0 {
-			cache.Store(dir, cfg.AllowListExtensions, cacheQuery, matchedLocations)
+			cache.Store(dir, extensions, cacheQuery, matchedLocations)
 		}
 	}()
 
