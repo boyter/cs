@@ -86,6 +86,9 @@ type Config struct {
 	MaxQueryChars int
 	MaxQueryTerms int
 
+	// TUI
+	TUI bool // force interactive TUI mode even when search terms are given
+
 	// MCP
 	MCPServer bool
 
