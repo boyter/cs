@@ -44,11 +44,12 @@ github.com/aymanbagabas/go-osc52/v2
 # github.com/boyter/go-string v1.0.6-0.20260611011129-ac73d0bec139
 ## explicit; go 1.24
 github.com/boyter/go-string
-# github.com/boyter/gocodewalker v1.5.2-0.20260905064325-27ad42ef7a81
+# github.com/boyter/gocodewalker v1.5.2-0.20260915052357-79ea126d5360
 ## explicit; go 1.23.0
 github.com/boyter/gocodewalker
 github.com/boyter/gocodewalker/go-gitignore
-# github.com/boyter/scc/v4 v4.1.0
+github.com/boyter/gocodewalker/go-gitignore/internal/fnmatch
+# github.com/boyter/scc/v4 v4.1.1-0.20261210233407-207846372ac6
 ## explicit; go 1.26.4
 github.com/boyter/scc/v4/processor
 # github.com/boyter/simplecache v0.0.0-20260310220729-445661819a53
@@ -90,9 +91,6 @@ github.com/containerd/console
 ## explicit; go 1.18
 github.com/cyphar/filepath-securejoin
 github.com/cyphar/filepath-securejoin/internal/consts
-# github.com/danwakefield/fnmatch v0.0.0-20160403171240-cbb64ac3d964
-## explicit
-github.com/danwakefield/fnmatch
 # github.com/emirpasic/gods v1.18.1
 ## explicit; go 1.2
 github.com/emirpasic/gods/containers

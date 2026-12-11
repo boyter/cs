@@ -4,8 +4,8 @@ go 1.26.4
 
 require (
 	github.com/boyter/go-string v1.0.6-0.20260611011129-ac73d0bec139
-	github.com/boyter/gocodewalker v1.5.2-0.20260905064325-27ad42ef7a81
-	github.com/boyter/scc/v4 v4.1.0
+	github.com/boyter/gocodewalker v1.5.2-0.20260915052357-79ea126d5360
+	github.com/boyter/scc/v4 v4.1.1-0.20261210233407-207846372ac6
 	github.com/boyter/simplecache v0.0.0-20260310220729-445661819a53
 	github.com/charmbracelet/bubbles v0.16.1
 	github.com/charmbracelet/bubbletea v0.24.2
@@ -28,7 +28,6 @@ require (
 	github.com/cloudflare/circl v1.6.3 // indirect
 	github.com/containerd/console v1.0.4-0.20230313162750-1ae8d489ac81 // indirect
 	github.com/cyphar/filepath-securejoin v0.6.1 // indirect
-	github.com/danwakefield/fnmatch v0.0.0-20160403171240-cbb64ac3d964 // indirect
 	github.com/emirpasic/gods v1.18.1 // indirect
 	github.com/go-git/gcfg v1.5.1-0.20230307220236-3a3c6141e376 // indirect
 	github.com/go-git/go-billy/v5 v5.9.0 // indirect
