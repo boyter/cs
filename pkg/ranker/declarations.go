@@ -130,6 +130,41 @@ var languageDeclarationPatterns = map[string][]DeclarationPattern{
 		{Prefix: []byte("private class ")},
 		{Prefix: []byte("protected class ")},
 	},
+	// scc reports .h files as "C Header", not "C", so headers need their own
+	// entry or they silently lose declaration detection (issue #35).
+	"C Header": {
+		{Prefix: []byte("#define ")},
+		{Prefix: []byte("typedef ")},
+		{Prefix: []byte("struct ")},
+		{Prefix: []byte("enum ")},
+		{Prefix: []byte("union ")},
+		{Prefix: []byte("extern ")},
+	},
+	// scc reports .m/.mm as "Objective C"/"Objective C++" when content
+	// heuristics agree; they get the C patterns plus Obj-C declaration forms.
+	"Objective C": {
+		{Prefix: []byte("#define ")},
+		{Prefix: []byte("typedef ")},
+		{Prefix: []byte("struct ")},
+		{Prefix: []byte("enum ")},
+		{Prefix: []byte("union ")},
+		{Prefix: []byte("@interface ")},
+		{Prefix: []byte("@protocol ")},
+		{Prefix: []byte("@implementation ")},
+	},
+	"Objective C++": {
+		{Prefix: []byte("#define ")},
+		{Prefix: []byte("typedef ")},
+		{Prefix: []byte("struct ")},
+		{Prefix: []byte("enum ")},
+		{Prefix: []byte("union ")},
+		{Prefix: []byte("class ")},
+		{Prefix: []byte("namespace ")},
+		{Prefix: []byte("template")},
+		{Prefix: []byte("@interface ")},
+		{Prefix: []byte("@protocol ")},
+		{Prefix: []byte("@implementation ")},
+	},
 	"C": {
 		{Prefix: []byte("#define ")},
 		{Prefix: []byte("typedef ")},
