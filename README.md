@@ -51,6 +51,7 @@ It comes with a TUI and HTTP mode for Interactive Exploration.
 ```shell
 cs      # enter TUI mode from this location
 cs -d   # enter HTTP mode on port 8080 by default
+cs --tui "/data.*code/"   # enter TUI mode with the query pre-populated and searched
 ```
 
 #### What makes it different from ripgrep or grep?
@@ -384,7 +385,8 @@ cs recursively searches the current directory using some boolean logic
 optionally combined with regular expressions.
 
 Works via command line where passed in arguments are the search terms
-or in a TUI mode with no arguments. Can also run in HTTP mode with
+or in a TUI mode with no arguments. Use --tui with search terms to
+start the TUI with the query pre-populated. Can also run in HTTP mode with
 the -d or --http-server flag.
 
 Searches by default use AND boolean syntax for all terms
@@ -470,6 +472,7 @@ Flags:
       --template-search string       path to a custom search template
       --template-style string        built-in theme for the HTTP server UI [dark, light, bare] (default "dark")
       --test-penalty float           score multiplier for test files when query has no test intent (0.0-1.0, 1.0=disabled) (default 0.4)
+      --tui                          force TUI mode even when search terms are given, pre-populating the query field
   -t, --type strings                 limit to language types [comma separated list: e.g. Go,Java,Python]
       --verbose                      print a warning to stderr for each file skipped as binary, minified or unreadable, or cut at --max-read-size-bytes, then a summary
   -v, --version                      version for cs
