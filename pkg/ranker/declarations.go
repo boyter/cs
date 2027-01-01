@@ -37,6 +37,17 @@ var languageDeclarationPatterns = map[string][]DeclarationPattern{
 		{Prefix: []byte("class ")},
 		{Prefix: []byte("async def ")},
 	},
+	"Mojo": {
+		{Prefix: []byte("fn ")},
+		{Prefix: []byte("pub fn ")},
+		{Prefix: []byte("def ")},
+		{Prefix: []byte("pub def ")},
+		{Prefix: []byte("struct ")},
+		{Prefix: []byte("trait ")},
+		{Prefix: []byte("alias "), NameBindsAfterPrefix: true},
+		{Prefix: []byte("comptime "), NameBindsAfterPrefix: true},
+		{Prefix: []byte("var "), NameBindsAfterPrefix: true},
+	},
 	"JavaScript": {
 		{Prefix: []byte("function ")},
 		{Prefix: []byte("function(")},
