@@ -57,6 +57,32 @@ func TestIsDeclarationLine_Python(t *testing.T) {
 	}
 }
 
+func TestIsDeclarationLine_Mojo(t *testing.T) {
+	cases := []struct {
+		line string
+		want bool
+	}{
+		{"fn main():", true},
+		{"pub fn area(self) -> Int:", true},
+		{"def helper(x: Int) -> Int:", true},
+		{"struct Widget:", true},
+		{"trait Drawable:", true},
+		{"alias FloatT = Float32", true},
+		{"comptime MAX = 10", true},
+		{"var width: Int", true},
+		{"return self.width * self.height", false},
+		{"x = foo()", false},
+		{"var_from_buffer = thing", false},
+	}
+
+	for _, tc := range cases {
+		got := IsDeclarationLine([]byte(tc.line), "Mojo")
+		if got != tc.want {
+			t.Errorf("IsDeclarationLine(%q, Mojo) = %v, want %v", tc.line, got, tc.want)
+		}
+	}
+}
+
 func TestIsDeclarationLine_JavaScript(t *testing.T) {
 	cases := []struct {
 		line string
